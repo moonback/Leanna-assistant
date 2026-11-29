@@ -1,7 +1,5 @@
-"""Tente une connexion Live (réponse audio) sur chaque modèle candidat et rapporte le résultat.
 
-Usage : uv run python scripts/probe_live.py [modele ...]
-"""
+"""Teste la génération audio Gemini Live."""
 import asyncio
 import sys
 import time
@@ -9,41 +7,64 @@ import time
 from google import genai
 from google.genai import types
 
-CANDIDATES = sys.argv[1:] or [
-    "gemini-3.8-flash-live",
-    "gemini-3.8-flash-live-preview",
-    "gemini-3.8-live",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-live",
-    "gemini-live-2.5-flash-preview",
-    "gemini-2.5-flash-native-audio-preview-09-2025",
-]
-
-CONFIG = types.LiveConnectConfig(response_modalities=[types.Modality.AUDIO])
+CONFIG = types.LiveConnectConfig(
+    response_modalities=[types.Modality.AUDIO]
+)
 
 
-async def probe(client: genai.Client, model: str) -> str:
-    t0 = time.perf_counter()
+async def probe(client, model):
+    start = time.perf_counter()
+
     try:
-        async with client.aio.live.connect(model=model, config=CONFIG) as session:
-            await session.send_realtime_input(text="Dis bonjour en un mot.")
+        async with client.aio.live.connect(
+            model=model,
+            config=CONFIG,
+        ) as session:
+
+            await session.send_client_content(
+                turns={
+                    "parts": [
+                        {"text": "Dis bonjour en un mot."}
+                    ]
+                }
+            )
+
             async for msg in session.receive():
-                if msg.data:  # premier fragment audio
-                    return f"OK  premier audio en {(time.perf_counter() - t0) * 1000:.0f} ms"
-            return "OK  connecté mais aucun audio reçu"
-    except Exception as e:  # on veut le message d'erreur brut pour chaque candidat
-        return f"ERR {type(e).__name__}: {str(e)[:160]}"
+                if msg.data:
+                    elapsed = (time.perf_counter() - start) * 1000
+                    return f"OK premier audio en {elapsed:.0f} ms"
+
+                if msg.server_content:
+                    content = msg.server_content
+                    if content.model_turn:
+                        for part in content.model_turn.parts or []:
+                            if part.text:
+                                print("TEXTE :", part.text)
+
+            return "Connecté, mais aucun audio reçu"
+
+    except Exception as exc:
+        return f"ERR {type(exc).__name__}: {exc}"
 
 
-async def main() -> None:
-    # les modèles Live ne sont joignables qu'en v1alpha avec cette clé (v1beta/v1 → HTTP 404)
-    client = genai.Client(http_options={"api_version": "v1alpha"})
-    for model in CANDIDATES:
-        try:
-            result = await asyncio.wait_for(probe(client, model), timeout=20)
-        except asyncio.TimeoutError:
-            result = "ERR timeout 20 s"
-        print(f"{model:50} {result}")
+async def main():
+    model = sys.argv[1] if len(sys.argv) > 1 else (
+        "gemini-2.5-flash-native-audio-preview-12-2025"
+    )
+
+    client = genai.Client(
+        http_options={"api_version": "v1alpha"}
+    )
+
+    try:
+        result = await asyncio.wait_for(
+            probe(client, model),
+            timeout=30,
+        )
+        print(f"\n{model}: {result}")
+    finally:
+        await client.aio.aclose()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

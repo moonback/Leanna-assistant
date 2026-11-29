@@ -84,7 +84,7 @@ Toute la configuration se fait par variables d'environnement (voir `.env.example
 | `GEMINI_API_KEY` | — | **Obligatoire.** Clé API Gemini. |
 | `GEMINI_LIVE_MODEL` | `gemini-3.1-flash-live-preview` | Modèle Live (voix temps réel) utilisé par Leanna. Vérifiez les modèles disponibles avec `scripts/list_live_models.py`. |
 | `GEMINI_WORKER_MODEL` | `gemini-3.8-flash` | Modèle texte des agents de travail (missions déléguées). |
-| `HALF_DUPLEX` | non défini | Mettre à `1` **sans casque** : le micro envoie du silence pendant que Leanna parle (anti-écho, elle ne s'entend pas elle-même). |
+| `HALF_DUPLEX` | non défini | Mettre à `1` **sans casque** : le micro est temporairement ignoré pendant la lecture de Leanna (anti-écho). |
 | `LEANNA_ALLOW_PYTHON` | non défini | Mettre à `1` pour activer `run_python` et la création d'outils (`create_tool`). Voir [Sécurité](#sécurité-et-limites-connues). |
 | `LEANNA_DB` | `data/leanna.db` | Chemin de la base SQLite (mémoire + missions). |
 | `LEANNA_WORKSPACE` | `workspace` | Racine de l'espace de travail fichiers de Leanna. |
@@ -99,8 +99,8 @@ main.py                  Point d'entrée : clients Gemini, assemblage des outils
                          contexte de démarrage, session Live.
 memory.py                Mémoire persistante SQLite (faits + missions).
 voice/
-  audio.py               Micro et haut-parleur en PCM 16 bits (sounddevice),
-                         tampon de lecture thread-safe, anti-écho half-duplex.
+  audio.py               Micro et haut-parleur PCM 16 bits, VAD local avec pré-roll
+                         et silence final, file bornée, anti-écho half-duplex.
   live_session.py        Boucle de session Gemini Live : envoi/réception audio,
                          appels d'outils hors flux audio, reprise de session
                          (GoAway / coupure réseau), transcription, annonces de missions.
@@ -122,7 +122,7 @@ tests/                   Suite pytest (~35 tests).
 
 ### Flux d'un tour de conversation
 
-1. Le micro (16 kHz, blocs de 32 ms) pousse l'audio dans une file asyncio ; le thread audio et la boucle asyncio communiquent par `call_soon_threadsafe`.
+1. Le micro (16 kHz, blocs de 32 ms) passe par un VAD local : seuls les segments parlés, leur pré-roll et 640 ms de silence final sont envoyés. La file asyncio est bornée pour éviter une latence qui s'accumule.
 2. `voice/live_session.py` envoie l'audio au modèle Live et reçoit l'audio de réponse, joué sur le haut-parleur (24 kHz) via un tampon partagé avec verrou.
 3. Si le modèle demande un **appel d'outil**, celui-ci s'exécute dans une tâche asyncio séparée : un outil lent ne bloque ni le son ni la réception.
 4. Une **mission terminée** dépose un message dans une *inbox* ; l'annonce au modèle attend 1,5 s de silence des deux côtés, pour ne pas couper la conversation.
@@ -246,7 +246,7 @@ Ces scripts ont servi à choisir les modèles par défaut ; réexécutez-les si 
 - **`run_python` et `create_tool` ne sont pas des bac à sable.** Le code exécuté tourne dans un processus dont on a seulement vidé l'environnement (la clé API n'y figure pas) et borné dans le temps ; il peut lire tout le disque. C'est pourquoi ces fonctions sont désactivées par défaut (`LEANNA_ALLOW_PYTHON`) et commentées comme telles dans le code — passer à un conteneur (Docker) avant d'exposer Leanna à des contenus non fiables.
 - **Espace de travail cloisonné, pas verrouillé** : les outils `read_file`/`write_file` refusent les chemins hors de `workspace/`, mais ce confinement ne vaut que pour ces deux outils.
 - **L'approbation vocale repose sur la transcription** : elle est robuste en usage normal, mais reste un mécanisme logiciel, pas une garantie cryptographique.
-- **Latence variable** : le seuil de détection de voix est fixe (`VOICE_THRESHOLD = 500`) ; à calibrer selon le micro si la latence affichée paraît absurde.
+- **Latence variable** : le VAD utilise un seuil énergétique initial (`VOICE_THRESHOLD = 450`) avec estimation adaptative du bruit ; à calibrer selon le micro si des syllabes sont coupées ou si le bruit ambiant déclenche l'envoi.
 - **Outil en cours pendant une reconnexion** : sa réponse est perdue et Leanna peut attendre en silence (limite connue, documentée dans le code).
 - **Recherche web indisponible pour les agents de travail** : faute d'avoir pu vérifier outils + Google Search ensemble sur le modèle texte (quota) ; à ajouter dès que `scripts/probe_tools.py` passe.
 - **Mémoire par mots-clés** : `recall` filtre par `LIKE` ; prévoir des embeddings si la mémoire dépasse quelques centaines de faits.
