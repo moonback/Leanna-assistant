@@ -1,5 +1,6 @@
-"""Session Gemini Live : micro → modèle → haut-parleur, avec reprise transparente (GoAway ou coupure réseau)."""
+"""Session Gemini Live : streaming bidirectionnel, reprise et erreurs de quota explicites."""
 import asyncio
+import re
 import time
 from dataclasses import dataclass
 
@@ -9,33 +10,90 @@ from websockets.exceptions import ConnectionClosed
 from voice.audio import IN_RATE
 
 MAX_RETRIES = 5
-IDLE_SECONDS = 1.5  # silence requis (des deux côtés) avant d'annoncer un résultat de mission
+IDLE_SECONDS = 1.5
+MAX_BACKOFF_SECONDS = 30.0
 
-
-HEARD: list[tuple[float, str]] = []  # (instant, fragment transcrit de ce que l'utilisateur a dit)
+HEARD: list[tuple[float, str]] = []
 
 
 def heard_since(t: float) -> str:
-    """Ce que l'utilisateur a dit à voix haute depuis l'instant t (sert à vérifier une approbation)."""
+    """Ce que l'utilisateur a dit à voix haute depuis l'instant t."""
     return " ".join(text for ts, text in HEARD if ts >= t)
 
 
 class QuotaExceeded(Exception):
-    """Quota Gemini Live épuisé pour cette clé."""
+    """Quota Gemini Live réellement épuisé (et non simple limite de débit)."""
 
 
 @dataclass
 class _State:
-    handle: str | None = None  # jeton de reprise fourni par le serveur
+    handle: str | None = None
     failures: int = 0
 
 
-async def run(client, model: str, config: types.LiveConnectConfig, audio, dispatch, inbox: asyncio.Queue) -> None:
-    """Converse indéfiniment ; se reconnecte en reprenant le contexte. Lève après MAX_RETRIES échecs d'affilée.
+def _error_status(error: Exception) -> int | None:
+    """Récupère le code HTTP des différentes versions du SDK google-genai."""
+    for name in ("code", "status_code", "status"):
+        value = getattr(error, name, None)
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
 
-    dispatch(name, args) -> dict exécute un appel d'outil du modèle.
-    inbox : textes (comptes rendus de missions) à faire annoncer par le modèle dès que la conversation est calme.
-    """
+
+def _error_text(error: Exception) -> str:
+    parts = [str(error)]
+    for name in ("message", "details"):
+        value = getattr(error, name, None)
+        if value:
+            parts.append(str(value))
+    return " ".join(parts).lower()
+
+
+def _is_temporary_rate_limit(error: Exception) -> bool:
+    text = _error_text(error)
+    return any(marker in text for marker in (
+        "per minute", "per second", "rate limit", "requests/min",
+        "tokens/min", "retry in", "retry_delay", "retry-after",
+    ))
+
+
+def _is_hard_quota_exhaustion(error: Exception) -> bool:
+    """Ne pas confondre un 429 temporaire avec une enveloppe de quota épuisée."""
+    text = _error_text(error)
+    if _is_temporary_rate_limit(error):
+        return False
+    return any(marker in text for marker in (
+        "exceeded your current quota",
+        "daily quota",
+        "quota for the day",
+        "billing account",
+        "billing is disabled",
+        "limit: 0",
+        "free_tier",
+        "free tier quota",
+    ))
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    """Respecte un délai Retry-After/Retry in Xs quand il est présent."""
+    text = _error_text(error)
+    match = re.search(r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*s", text)
+    if match:
+        return min(float(match.group(1)), MAX_BACKOFF_SECONDS)
+    retry_after = getattr(error, "retry_after", None)
+    try:
+        if retry_after is not None:
+            return min(max(float(retry_after), 0.5), MAX_BACKOFF_SECONDS)
+    except (TypeError, ValueError):
+        pass
+    return min(2.0 ** max(attempt - 1, 0), MAX_BACKOFF_SECONDS)
+
+
+async def run(client, model: str, config: types.LiveConnectConfig, audio, dispatch, inbox: asyncio.Queue) -> None:
+    """Converse indéfiniment ; reprend la session ou retente les erreurs temporaires."""
     state = _State()
     while True:
         config.session_resumption = types.SessionResumptionConfig(handle=state.handle)
@@ -43,26 +101,37 @@ async def run(client, model: str, config: types.LiveConnectConfig, audio, dispat
             async with client.aio.live.connect(model=model, config=config) as session:
                 print(f"Connecté à {model}" + (" (reprise de session)" if state.handle else "") + ". Parlez !")
                 await _converse(session, audio, state, dispatch, inbox)
-        except (ConnectionClosed, errors.APIError, OSError) as e:
-            if "quota" in str(e).lower():
-                raise QuotaExceeded() from e  # réessayer ne sert à rien avant la remise à zéro du quota
+        except (ConnectionClosed, errors.APIError, OSError) as exc:
+            status = _error_status(exc)
+            if _is_hard_quota_exhaustion(exc):
+                raise QuotaExceeded(str(exc)) from exc
+
             state.failures += 1
             if state.failures > MAX_RETRIES:
                 raise
             if state.failures >= 2:
-                state.handle = None  # le jeton est peut-être périmé : on repart d'une session neuve
-            print(f"  [connexion perdue ({type(e).__name__}: {str(e)[:150]}) — tentative {state.failures}/{MAX_RETRIES}]")
-            await asyncio.sleep(0.5 * state.failures)
+                state.handle = None
+
+            delay = _retry_delay(exc, state.failures) if status == 429 else min(0.5 * state.failures, 5.0)
+            kind = "limite temporaire (429)" if status == 429 else "connexion/API"
+            print(
+                f"  [{kind} : {type(exc).__name__}: {str(exc)[:180]} "
+                f"— nouvelle tentative dans {delay:.1f} s "
+                f"({state.failures}/{MAX_RETRIES})]"
+            )
+            await asyncio.sleep(delay)
 
 
 async def _converse(session, audio, state: _State, dispatch, inbox: asyncio.Queue) -> None:
-    """Pompe audio dans les deux sens. Rend la main sur GoAway (le serveur va fermer : on se reconnecte)."""
-    tool_tasks: dict[str, asyncio.Task] = {}  # appels d'outils en cours, par id
+    """Pompe l'audio dans les deux sens et traite les outils sans bloquer la réception."""
+    tool_tasks: dict[str, asyncio.Task] = {}
 
     async def send() -> None:
         while True:
             data = await audio.mic.get()
-            await session.send_realtime_input(audio=types.Blob(data=data, mime_type=f"audio/pcm;rate={IN_RATE}"))
+            await session.send_realtime_input(
+                audio=types.Blob(data=data, mime_type=f"audio/pcm;rate={IN_RATE}")
+            )
 
     async def call_tool(fc: types.FunctionCall) -> None:
         print(f"  [outil {fc.name} {fc.args or {}}]")
@@ -73,27 +142,30 @@ async def _converse(session, audio, state: _State, dispatch, inbox: asyncio.Queu
 
     async def announce() -> None:
         while True:
-            text = await inbox.get()
+            message = await inbox.get()
             try:
                 while audio.player.busy() or time.perf_counter() - audio.last_voice < IDLE_SECONDS:
                     await asyncio.sleep(0.2)
-                await session.send_realtime_input(text=text)
-            except BaseException:
-                inbox.put_nowait(text)  # session coupée avant l'annonce : on la fera dans la suivante
+                await session.send_realtime_input(text=message)
+            except asyncio.CancelledError:
+                inbox.put_nowait(message)
+                raise
+            except Exception:
+                inbox.put_nowait(message)
                 raise
 
     sender = asyncio.create_task(send())
     announcer = asyncio.create_task(announce())
     try:
-        while True:  # receive() s'arrête à chaque fin de tour
+        while True:
             got_any = False
             async for msg in session.receive():
                 got_any = True
                 state.failures = 0
-                if msg.tool_call:  # hors de la boucle de réception : un outil lent ne coupe pas le son
+                if msg.tool_call:
                     for fc in msg.tool_call.function_calls or []:
                         task = tool_tasks[fc.id] = asyncio.create_task(call_tool(fc))
-                        task.add_done_callback(lambda _, i=fc.id: tool_tasks.pop(i, None))
+                        task.add_done_callback(lambda _, call_id=fc.id: tool_tasks.pop(call_id, None))
                 if msg.tool_call_cancellation:
                     for call_id in msg.tool_call_cancellation.ids or []:
                         if call_id in tool_tasks:
@@ -105,10 +177,10 @@ async def _converse(session, audio, state: _State, dispatch, inbox: asyncio.Queu
     finally:
         sender.cancel()
         announcer.cancel()
-        # shortcut: un outil en cours pendant une reconnexion est perdu et Leanna peut attendre sa réponse en silence ;
-        # renvoyer la réponse dans la session reprise si ça arrive en pratique
-        for task in list(tool_tasks.values()):
+        pending_tools = list(tool_tasks.values())
+        for task in pending_tools:
             task.cancel()
+        await asyncio.gather(sender, announcer, *pending_tools, return_exceptions=True)
 
 
 def _handle_message(msg: types.LiveServerMessage, audio, state: _State) -> bool:

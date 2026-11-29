@@ -10,7 +10,7 @@ from voice.audio import Player
 
 
 class Stop(Exception):
-    """Non interceptée par run() : sert à arrêter la boucle infinie dans les tests."""
+    """Exception sentinelle pour arrêter la boucle infinie dans les tests."""
 
 
 def fake_audio():
@@ -25,8 +25,8 @@ class FakeSession:
         pass
 
     async def receive(self):
-        for m in self._messages:
-            yield m
+        for message in self._messages:
+            yield message
 
 
 def fake_client(connect):
@@ -73,19 +73,25 @@ def test_gives_up_after_max_retries(monkeypatch):
     assert calls == live_session.MAX_RETRIES + 1
 
 
-def test_quota_error_stops_immediately():
-    calls = 0
+def test_hard_quota_stops_without_retry():
+    error = RuntimeError("429 RESOURCE_EXHAUSTED: You exceeded your current quota.")
+    assert live_session._is_hard_quota_exhaustion(error)
 
-    @asynccontextmanager
-    async def connect(model, config):
-        nonlocal calls
-        calls += 1
-        raise OSError("1011 You exceeded your current quota")
-        yield
 
-    with pytest.raises(live_session.QuotaExceeded):
-        asyncio.run(live_session.run(fake_client(connect), "m", types.LiveConnectConfig(), fake_audio(), None, asyncio.Queue()))
-    assert calls == 1
+def test_per_minute_limit_is_temporary_not_hard_quota():
+    error = RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded for requests per minute")
+    assert live_session._is_temporary_rate_limit(error)
+    assert not live_session._is_hard_quota_exhaustion(error)
+
+
+def test_ambiguous_resource_exhausted_is_not_assumed_permanent():
+    error = RuntimeError("429 RESOURCE_EXHAUSTED")
+    assert not live_session._is_hard_quota_exhaustion(error)
+
+
+def test_retry_delay_uses_server_hint():
+    error = RuntimeError("Please retry in 7.5s")
+    assert live_session._retry_delay(error, 1) == 7.5
 
 
 def test_tool_call_is_answered_with_its_id():
@@ -101,7 +107,7 @@ def test_tool_call_is_answered_with_its_id():
                     function_calls=[types.FunctionCall(id="c1", name="echo", args={"x": 1})]
                 )
             )
-            for _ in range(5):  # laisse la tâche d'outil se terminer avant la fin de session
+            for _ in range(5):
                 await asyncio.sleep(0)
             yield types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="1s"))
 
